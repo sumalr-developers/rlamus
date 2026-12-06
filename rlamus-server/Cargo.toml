@@ -24,3 +24,5 @@ smol_str = { version = "0.3.6", features = ["serde"] }
 anyhow = "1.0.102"
 apns-h2 = "0.11.0"
 tokio-util = { version = "0.7.18", features = ["rt"] }
+tar = "0.4"
+imageproc = { workspace = true }

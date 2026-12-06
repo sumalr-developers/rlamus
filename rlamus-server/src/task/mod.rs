@@ -6,6 +6,7 @@ use uuid::Uuid;
 mod cached_registry;
 pub mod expire;
 mod fs_registry;
+pub mod state;
 
 pub use cached_registry::CachedRegistry;
 pub use fs_registry::FsRegistry;

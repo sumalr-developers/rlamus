@@ -124,6 +124,30 @@ impl Scraper {
         return Ok(raw_markdown);
     }
 
+    /// Capture the entire page as patches no larger than `max_size`
+    /// (default: [`PatchSize::default`]), ordered row-major.
+    /// `ScreenshotPart::section` is the patch's rectangle in page (CSS pixel) coordinates.
+    pub async fn get_screenshots(
+        &self,
+        url: impl Into<NavigateParams>,
+        max_size: PatchSize,
+    ) -> Result<Box<[ScreenshotPart]>, Error> {
+        let page = self
+            .browser
+            .new_page(
+                CreateTargetParams::builder()
+                    .url("about:blank") // Will enable stealth mode later
+                    .build()
+                    .unwrap(),
+            )
+            .await?;
+        let parts = capture_full_page(&page, url.into(), max_size).await;
+        if let Err(err) = page.close().await {
+            tracing::warn!("unable to close page: {err}");
+        }
+        parts
+    }
+
     pub async fn get_markdown_uncropped(
         &self,
         url: impl Into<NavigateParams>,
@@ -381,6 +405,54 @@ impl Scraper {
     }
 }
 
+/// Maximum size of a single screenshot patch in pixels; `None` = unconstrained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchSize {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl Default for PatchSize {
+    /// Unconstrained width, height capped at 1024.
+    fn default() -> Self {
+        Self {
+            width: None,
+            height: Some(1024),
+        }
+    }
+}
+
+async fn capture_full_page(
+    page: &Page,
+    destination: NavigateParams,
+    max_size: PatchSize,
+) -> Result<Box<[ScreenshotPart]>, Error> {
+    page.enable_stealth_mode().await?;
+    page.goto(destination).await?.wait_for_navigation().await?;
+
+    let content = page.layout_metrics().await?.css_content_size;
+    let width = content.width.ceil() as u32;
+    let height = content.height.ceil() as u32;
+    if width == 0 || height == 0 {
+        return Ok(Box::new([]));
+    }
+    // A zero limit would never advance; treat it as 1.
+    let step_x = max_size.width.map_or(width, |it| it.clamp(1, width));
+    let step_y = max_size.height.map_or(height, |it| it.clamp(1, height));
+
+    let mut parts =
+        Vec::with_capacity((width.div_ceil(step_x) * height.div_ceil(step_y)) as usize);
+    for top in (0..height).step_by(step_y as usize) {
+        for left in (0..width).step_by(step_x as usize) {
+            let section = Rect::at(left as i32, top as i32)
+                .of_size(step_x.min(width - left), step_y.min(height - top));
+            let image = take_screenshot(page, section).await?;
+            parts.push(ScreenshotPart { image, section });
+        }
+    }
+    Ok(parts.into_boxed_slice())
+}
+
 async fn take_screenshot(page: &Page, viewport: Rect) -> Result<RgbImage, CdpError> {
     let screenshot = page
         .screenshot(
@@ -447,7 +519,11 @@ fn annotate_screenshot<'a>(
             annotated.insert(section.id);
         }
 
-        drawing::draw_hollow_rect_mut(screenshot, bounds, FRAME_COLORS[section_id % FRAME_COLORS.len()]);
+        drawing::draw_hollow_rect_mut(
+            screenshot,
+            bounds,
+            FRAME_COLORS[section_id % FRAME_COLORS.len()],
+        );
         let section_text = format!("Section {}", section.id);
         let mut scale = 24f32;
         let (mut width, mut height) = drawing::text_size(scale, &font, &section_text);
@@ -469,7 +545,11 @@ fn annotate_screenshot<'a>(
                 .min(viewport.height() as i32 - padding as i32 * 3 - height as i32),
         )
         .of_size(width + padding * 2, height + padding * 2);
-        drawing::draw_filled_rect_mut(screenshot, draw_area, FRAME_COLORS[section_id % FRAME_COLORS.len()]);
+        drawing::draw_filled_rect_mut(
+            screenshot,
+            draw_area,
+            FRAME_COLORS[section_id % FRAME_COLORS.len()],
+        );
         drawing::draw_text_mut(
             screenshot,
             WHITE,
@@ -516,6 +596,12 @@ struct BoundingRect {
     left: f32,
     top: f32,
     id: u32,
+}
+
+#[derive(Debug)]
+pub struct ScreenshotPart {
+    pub image: RgbImage,
+    pub section: Rect,
 }
 
 impl Into<Rect> for BoundingRect {

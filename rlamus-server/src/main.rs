@@ -1,25 +1,18 @@
-use std::{
-    any::Any,
-    borrow::Cow,
-    convert::Infallible,
-    fmt::{Debug, Display},
-    future,
-    sync::Arc,
-    time::Duration,
-};
+use std::{borrow::Cow, convert::Infallible, fmt::Display, future, sync::Arc, time::Duration};
 
 use anyhow::anyhow;
 use axum::{
-    Form, Json, RequestExt, Router,
-    extract::{FromRequest, Path, Request, State},
-    http::{StatusCode, header::CONTENT_TYPE},
-    response::{IntoResponse, Response, Sse, sse},
+    Json, Router,
+    body::Bytes,
+    extract::{Path, State},
+    response::{IntoResponse, Sse, sse},
     routing::{delete, get, patch, post},
 };
 use clap::{CommandFactory, Parser};
 use futures::{Stream, StreamExt};
+use imageproc::image::{self, EncodableLayout, ImageEncoder};
 use rlamus_core::{
-    embeddings::{self, Embeddings},
+    embeddings::Embeddings,
     environ,
     ollama::OllamaRunner,
     scraper::{
@@ -30,8 +23,6 @@ use rlamus_core::{
     },
     summarize::Summarize,
 };
-use serde::{Deserialize, Serialize};
-use smol_str::{SmolStr, ToSmolStr};
 use tokio::sync::Mutex;
 use tokio_util::task::AbortOnDropHandle;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -39,6 +30,7 @@ use uuid::Uuid;
 
 use crate::{
     args::Args,
+    request::JsonOrForm,
     shutdown::shutdown_handler,
     state::{AppFoundation, AppState},
     task::{
@@ -49,6 +41,9 @@ use crate::{
 
 mod args;
 mod push;
+mod request;
+mod response;
+mod screenshot;
 mod shutdown;
 mod state;
 mod task;
@@ -190,98 +185,10 @@ where
             .route("/task/{id}", patch(task_retry_handler))
             .route("/task/{id}/sse", get(task_sse_get_handler))
             .route("/embeddings", post(get_embeddings_handler))
+            .route("/screenshots", post(get_screenshots_handler))
             .with_state((Arc::clone(&state), Arc::clone(&foundation))),
         state,
     ))
-}
-
-async fn run_task<F>(input: CreateTask, app: Arc<AppFoundation>, set_state: F)
-where
-    F: AsyncFn(TaskState) -> (),
-{
-    set_state(TaskState::Scraping).await;
-
-    let doc = match app.scraper.get_markdown_uncropped(input.url).await {
-        Ok(doc) => doc,
-        Err(err) => {
-            set_state(TaskState::Failed(
-                format!("Page scraping failed: {err}").into(),
-            ))
-            .await;
-            return;
-        }
-    };
-
-    let title = doc.title.map(|it| it.to_smolstr());
-    set_state(TaskState::Summarizing {
-        title: title.clone(),
-    })
-    .await;
-    let summary = match app.summarizer.summarize(&doc.content).await {
-        Ok(summary) => {
-            let ss = summary.to_smolstr();
-            set_state(TaskState::Embedding {
-                title: title.clone(),
-                summary: ss.clone(),
-            })
-            .await;
-            ss
-        }
-        Err(err) => {
-            set_state(TaskState::Failed(
-                format!("Summarization failed: {err}").into(),
-            ))
-            .await;
-            return;
-        }
-    };
-
-    match app.embedder.get_embeddings([summary.clone()]).await {
-        Ok(response) => {
-            set_state(TaskState::Done {
-                title: title.clone(),
-                summary: summary.clone(),
-                embedding: response.embeddings.into_iter().next().unwrap(),
-                embedding_model: response.model_name,
-            })
-            .await;
-        }
-        Err(err) => {
-            set_state(TaskState::Failed(format!("Embedding failed: {err}").into())).await;
-            return;
-        }
-    }
-}
-
-async fn update_task_state<R>(
-    task: Task,
-    input: &CreateTask,
-    state: &AppState<R>,
-    foundation: &AppFoundation,
-) where
-    R: TaskRegistry + Sync + 'static,
-    R::Error: Display + Send + 'static,
-{
-    state.expire.lock().await.insert(task.id).await;
-    if let Some(client) = foundation.apn_client.as_ref()
-        && let Some(device_token) = input.apn_device_token.as_ref()
-        && let Some(topic) = input.apn_topic.as_ref()
-    {
-        tracing::trace!("push APN");
-        _ = push::apn_state_change(&task, client, device_token, Some(topic))
-                        .await
-                        .inspect_err(|err| {
-                            tracing::error!({ topic = ?topic, device_token = ?device_token }, "unable to push APN: {err}")
-                        });
-    } else {
-        tracing::trace!("no APN configured, skipping");
-    }
-
-    _ = state
-        .registry
-        .insert(task)
-        .await
-        .inspect_err(|err| tracing::error!("failed to update task state: {err}"));
 }
 
 // ---- Handlers ----
@@ -292,8 +199,8 @@ async fn root_handler() -> &'static str {
 
 async fn task_create_handler<R>(
     State((app, foundation)): State<(Arc<AppState<R>>, Arc<AppFoundation>)>,
-    JsonOrForm(input): JsonOrForm<CreateTask>,
-) -> Result<CreateTaskSuccess, R::Error>
+    JsonOrForm(input): JsonOrForm<request::CreateTask>,
+) -> Result<response::CreateTaskSuccess, R::Error>
 where
     R: TaskRegistry + Send + Sync + 'static,
     R::Error: IntoResponse + Display + Send,
@@ -304,11 +211,11 @@ where
 
     let handle = {
         let app = Arc::clone(&app);
-        tokio::spawn(run_task(
+        tokio::spawn(task::state::run_task(
             input.clone(),
             Arc::clone(&foundation),
             async move |state| {
-                update_task_state(
+                task::state::update_task_state(
                     Task {
                         id: task_id.clone(),
                         url: input.url.clone().into(),
@@ -327,14 +234,14 @@ where
         .await
         .insert(task_id.clone(), AbortOnDropHandle::new(handle));
 
-    Ok(CreateTaskSuccess { task_id })
+    Ok(response::CreateTaskSuccess { task_id })
 }
 
 async fn task_retry_handler<R>(
     State((app, foundation)): State<(Arc<AppState<R>>, Arc<AppFoundation>)>,
     Path(id): Path<Uuid>,
-    JsonOrForm(input): JsonOrForm<PatchTask>,
-) -> Result<PatchTaskResponse, R::Error>
+    JsonOrForm(input): JsonOrForm<request::PatchTask>,
+) -> Result<response::PatchTaskResponse, R::Error>
 where
     R: TaskRegistry + Send + Sync + 'static,
     R::Error: IntoResponse + Display + Send,
@@ -348,18 +255,18 @@ where
         app.registry.insert(task.clone()).await?;
 
         let task_url = task.url.clone();
-        let create_input = CreateTask {
+        let create_input = request::CreateTask {
             url: task_url.clone().into(),
             apn_device_token: input.apn_device_token,
             apn_topic: input.apn_topic,
         };
         let handle = {
             let app = Arc::clone(&app);
-            tokio::spawn(run_task(
+            tokio::spawn(task::state::run_task(
                 create_input.clone(),
                 Arc::clone(&foundation),
                 async move |state| {
-                    update_task_state(
+                    task::state::update_task_state(
                         Task {
                             id: id.clone(),
                             url: task_url.clone(),
@@ -380,10 +287,11 @@ where
     }
     Ok(task.into())
 }
+
 async fn task_get_handler<R>(
     State((app, _)): State<(Arc<AppState<R>>, Arc<AppFoundation>)>,
     Path(id): Path<Uuid>,
-) -> Result<GetTask, R::Error>
+) -> Result<response::GetTask, R::Error>
 where
     R: TaskRegistry + Sync + 'static,
     R::Error: IntoResponse + Send,
@@ -398,7 +306,7 @@ where
 async fn task_delete_handler<R>(
     State((app, _)): State<(Arc<AppState<R>>, Arc<AppFoundation>)>,
     Path(id): Path<Uuid>,
-) -> Result<DeleteTask, R::Error>
+) -> Result<response::DeleteTask, R::Error>
 where
     R: TaskRegistry + Sync + 'static,
     R::Error: IntoResponse + Sync + Send,
@@ -446,190 +354,52 @@ where
 
 async fn get_embeddings_handler<S>(
     State((_, foundation)): State<(S, Arc<AppFoundation>)>,
-    JsonOrForm(input): JsonOrForm<GetEmbeddings>,
-) -> Result<Json<GetEmbeddingsSuccess>, InternalServerError> {
+    JsonOrForm(input): JsonOrForm<request::GetEmbeddings>,
+) -> Result<Json<response::GetEmbeddingsSuccess>, response::InternalServerError> {
     let response = foundation.embedder.get_embeddings(input.queries).await?;
     Ok(Json(response.into()))
 }
 
-#[derive(Debug, Deserialize, Clone)]
-struct CreateTask {
-    url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    apn_device_token: Option<SmolStr>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    apn_topic: Option<SmolStr>,
-}
+async fn get_screenshots_handler<S>(
+    State((_, foundation)): State<(S, Arc<AppFoundation>)>,
+    JsonOrForm(input): JsonOrForm<request::GetScreenshots>,
+) -> Result<Bytes, response::InternalServerError> {
+    let screenshots = foundation
+        .scraper
+        .get_screenshots(input.url, input.max_size)
+        .await?;
+    let mut buffer = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut buffer);
+        for (idx, screenshot) in screenshots.into_iter().enumerate() {
+            let mut image_data = Vec::new();
+            let encoder = image::codecs::png::PngEncoder::new(&mut image_data);
+            encoder.write_image(
+                screenshot.image.as_bytes(),
+                screenshot.image.width(),
+                screenshot.image.height(),
+                image::ExtendedColorType::Rgb8,
+            )?;
+            let mut image_header = tar::Header::new_gnu();
+            image_header.set_size(image_data.len() as u64);
+            builder.append_data(
+                &mut image_header,
+                format!("s_{idx}.png"),
+                image_data.as_bytes(),
+            )?;
 
-#[derive(Debug, Deserialize, Clone)]
-struct PatchTask {
-    url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    apn_device_token: Option<SmolStr>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    apn_topic: Option<SmolStr>,
-}
+            let metadata_data =
+                serde_json::to_vec::<screenshot::ScreenshotRect>(&screenshot.section.into())?;
+            let mut metadata_header = tar::Header::new_gnu();
+            metadata_header.set_size(metadata_data.len() as u64);
 
-#[derive(Debug, Deserialize, Clone)]
-struct GetEmbeddings {
-    queries: Vec<String>,
-}
-
-struct CreateTaskSuccess {
-    task_id: Uuid,
-}
-
-enum GetTask {
-    NotFound,
-    Found(Task),
-}
-
-enum DeleteTask {
-    NotFound,
-    Deleted,
-}
-
-enum PatchTaskResponse {
-    NotFound,
-    Patched,
-}
-
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct GetEmbeddingsSuccess {
-    embeddings: Vec<Vec<f32>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model_name: Option<String>,
-}
-
-struct InternalServerError(anyhow::Error);
-
-impl IntoResponse for CreateTaskSuccess {
-    fn into_response(self) -> Response {
-        Response::builder()
-            .status(StatusCode::CREATED)
-            .body(self.task_id.to_string().into())
-            .unwrap()
-    }
-}
-
-impl IntoResponse for GetTask {
-    fn into_response(self) -> Response {
-        match self {
-            GetTask::NotFound => Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body("Task not found".into())
-                .unwrap(),
-            GetTask::Found(task) => Json(task).into_response(),
+            builder.append_data(
+                &mut metadata_header,
+                format!("s_{idx}.json"),
+                metadata_data.as_bytes(),
+            )?;
         }
+        builder.finish()?;
     }
-}
-
-impl IntoResponse for DeleteTask {
-    fn into_response(self) -> Response {
-        match self {
-            DeleteTask::NotFound => Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body("Task not found".into())
-                .unwrap(),
-            DeleteTask::Deleted => Response::builder()
-                .status(StatusCode::OK)
-                .body("Task deleted".into())
-                .unwrap(),
-        }
-    }
-}
-
-impl IntoResponse for PatchTaskResponse {
-    fn into_response(self) -> Response {
-        match self {
-            PatchTaskResponse::NotFound => Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body("Task not found".into())
-                .unwrap(),
-            PatchTaskResponse::Patched => Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .body("Task patched".into())
-                .unwrap(),
-        }
-    }
-}
-
-impl IntoResponse for InternalServerError {
-    fn into_response(self) -> Response {
-        (StatusCode::INTERNAL_SERVER_ERROR, self.0.to_string()).into_response()
-    }
-}
-
-impl From<Option<Task>> for GetTask {
-    fn from(value: Option<Task>) -> Self {
-        value.map(Self::Found).unwrap_or(Self::NotFound)
-    }
-}
-
-impl From<Option<Task>> for DeleteTask {
-    fn from(value: Option<Task>) -> Self {
-        match value {
-            Some(_) => Self::Deleted,
-            None => Self::NotFound,
-        }
-    }
-}
-
-impl From<Option<Task>> for PatchTaskResponse {
-    fn from(value: Option<Task>) -> Self {
-        match value {
-            Some(_) => Self::Patched,
-            None => Self::NotFound,
-        }
-    }
-}
-
-impl<E> From<E> for InternalServerError
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    fn from(value: E) -> Self {
-        Self(anyhow::Error::new(value))
-    }
-}
-
-impl From<embeddings::Response> for GetEmbeddingsSuccess {
-    fn from(value: embeddings::Response) -> Self {
-        Self {
-            embeddings: value.embeddings,
-            model_name: Some(value.model_name),
-        }
-    }
-}
-
-struct JsonOrForm<T>(T);
-
-impl<S, T> FromRequest<S> for JsonOrForm<T>
-where
-    S: Send + Sync,
-    Json<T>: FromRequest<()>,
-    Form<T>: FromRequest<()>,
-    T: 'static,
-{
-    type Rejection = Response;
-
-    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
-        let content_type_header = req.headers().get(CONTENT_TYPE);
-        let content_type = content_type_header.and_then(|value| value.to_str().ok());
-
-        if let Some(content_type) = content_type {
-            if content_type.starts_with("application/json") {
-                let Json(payload) = req.extract().await.map_err(IntoResponse::into_response)?;
-                return Ok(Self(payload));
-            }
-
-            if content_type.starts_with("application/x-www-form-urlencoded") {
-                let Form(payload) = req.extract().await.map_err(IntoResponse::into_response)?;
-                return Ok(Self(payload));
-            }
-        }
-
-        Err(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response())
-    }
+    Ok(buffer.into())
 }
