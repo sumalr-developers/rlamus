@@ -366,7 +366,7 @@ async fn get_screenshots_handler<S>(
 ) -> Result<Bytes, response::InternalServerError> {
     let screenshots = foundation
         .scraper
-        .get_screenshots(input.url, input.max_size)
+        .get_screenshots(&input.url, input.get_patch_size()?)
         .await?;
     let mut buffer = Vec::new();
     {

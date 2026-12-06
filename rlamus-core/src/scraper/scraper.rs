@@ -406,7 +406,7 @@ impl Scraper {
 }
 
 /// Maximum size of a single screenshot patch in pixels; `None` = unconstrained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PatchSize {
     pub width: Option<u32>,
     pub height: Option<u32>,

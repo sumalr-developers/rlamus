@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use axum::{
     Form, Json, RequestExt as _,
     extract::{FromRequest, Request},
@@ -34,8 +36,17 @@ pub struct GetEmbeddings {
 #[derive(Debug, Deserialize, Clone)]
 pub struct GetScreenshots {
     pub url: String,
-    #[serde(default, flatten)]
-    pub max_size: PatchSize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<StringOrU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<StringOrU32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum StringOrU32 {
+    String(String),
+    U32(u32),
 }
 
 pub struct JsonOrForm<T>(pub T);
@@ -66,5 +77,26 @@ where
         }
 
         Err(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response())
+    }
+}
+
+impl StringOrU32 {
+    fn parse<F: FromStr>(&self) -> Result<F, F::Err> {
+        match self {
+            StringOrU32::String(s) => s.parse::<F>(),
+            StringOrU32::U32(i) => StringOrU32::String(format!("{i}")).parse(),
+        }
+    }
+}
+
+impl GetScreenshots {
+    pub fn get_patch_size(&self) -> Result<PatchSize, <u32 as FromStr>::Err> {
+        if self.width.is_none() && self.height.is_none() {
+            return Ok(PatchSize::default());
+        }
+        Ok(PatchSize {
+            width: self.width.as_ref().map(|it| it.parse()).transpose()?,
+            height: self.height.as_ref().map(|it| it.parse()).transpose()?,
+        })
     }
 }
