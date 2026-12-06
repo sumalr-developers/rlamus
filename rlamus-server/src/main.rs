@@ -382,6 +382,8 @@ async fn get_screenshots_handler<S>(
             )?;
             let mut image_header = tar::Header::new_gnu();
             image_header.set_size(image_data.len() as u64);
+            image_header.set_cksum();
+            image_header.set_mode(777);
             builder.append_data(
                 &mut image_header,
                 format!("s_{idx}.png"),
@@ -392,6 +394,8 @@ async fn get_screenshots_handler<S>(
                 serde_json::to_vec::<screenshot::ScreenshotRect>(&screenshot.section.into())?;
             let mut metadata_header = tar::Header::new_gnu();
             metadata_header.set_size(metadata_data.len() as u64);
+            metadata_header.set_cksum();
+            metadata_header.set_mode(777);
 
             builder.append_data(
                 &mut metadata_header,
